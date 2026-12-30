@@ -1,0 +1,58 @@
+{
+  "name": "identityhub",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Identity and Access Management platform",
+  "type": "module",
+  "packageManager": "npm@10.9.9",
+  "engines": {
+    "node": ">=22.13.0",
+    "npm": ">=10"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "setup:env": "node scripts/setup-env.js",
+    "keys:generate": "node scripts/signing-key.js",
+    "user:create": "npm run user:create --workspace @identityhub/api --",
+    "user:set-password": "npm run user:set-password --workspace @identityhub/api --",
+    "user:reset-mfa": "npm run user:reset-mfa --workspace @identityhub/api --",
+    "user:suspend": "npm run user:suspend --workspace @identityhub/api --",
+    "user:reactivate": "npm run user:reactivate --workspace @identityhub/api --",
+    "secrets:reencrypt": "npm run secrets:reencrypt --workspace @identityhub/api --",
+    "dev": "npm run infra:up && npm run dev:apps",
+    "dev:apps": "turbo run dev",
+    "dev:api": "turbo run dev --filter=@identityhub/api",
+    "dev:web": "turbo run dev --filter=@identityhub/web",
+    "build": "turbo run build",
+    "test": "turbo run test",
+    "test:integration": "turbo run test:integration",
+    "lint": "eslint . --max-warnings=0",
+    "lint:fix": "eslint . --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "infra:up": "docker compose --env-file .env -f infrastructure/docker/docker-compose.yml up -d --wait",
+    "infra:down": "docker compose --env-file .env -f infrastructure/docker/docker-compose.yml down",
+    "infra:status": "docker compose --env-file .env -f infrastructure/docker/docker-compose.yml ps",
+    "infra:logs": "docker compose --env-file .env -f infrastructure/docker/docker-compose.yml logs -f",
+    "db:migrate": "npm run db:migrate --workspace @identityhub/api --",
+    "db:deploy": "npm run db:deploy --workspace @identityhub/api --",
+    "db:status": "npm run db:status --workspace @identityhub/api --"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@next/eslint-plugin-next": "16.5.3",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.1",
+    "prettier": "^3.10.3",
+    "turbo": "^2.11.18"
+  },
+  "overrides": {
+    "effect": "3.22.6",
+    "mysql2": "3.27.0"
+  }
+}

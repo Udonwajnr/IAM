@@ -1,0 +1,1545 @@
+// IdentityHub database schema. The reasoning behind it is in
+// docs/database-architecture.md.
+//
+// Conventions
+// - Organization is the tenant. Tables owned by a tenant carry organization_id.
+// - Tenant-owned parents have a unique (organizationId, id). Children reference
+//   that pair, so PostgreSQL rejects links between two tenants. The same index
+//   serves "list by organization".
+// - CHECK constraints and triggers cannot be expressed here. They are in the
+//   integrity_checks migration.
+// - There are two separate identity domains. User, Identity, Membership, Session
+//   and RefreshToken are for people who manage an organization in IdentityHub.
+//   Models named EndUser* are for people who sign in to its applications.
+//   Nothing links the two. See docs/identity-architecture.md.
+// - `*Hash` columns hold a lowercase hex SHA-256 digest, never the raw value.
+//   `passwordHash` is the exception: an Argon2id string with its parameters.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Administrative identities (control plane; global, not tenant-owned)
+// ---------------------------------------------------------------------------
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+
+  @@map("user_status")
+}
+
+/// The global account of a person who manages organizations in IdentityHub. Credentials are deliberately not stored here.
+model User {
+  id              String     @id @default(uuid(7)) @db.Uuid
+  /// As entered, for display and delivery.
+  email           String     @db.VarChar(320)
+  /// Canonical lowercase form, used for lookup and uniqueness.
+  normalizedEmail String     @unique @map("normalized_email") @db.VarChar(320)
+  name            String?    @db.VarChar(200)
+  status          UserStatus @default(ACTIVE)
+  emailVerifiedAt DateTime?  @map("email_verified_at") @db.Timestamptz(3)
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt       DateTime?  @map("deleted_at") @db.Timestamptz(3)
+
+  identities  Identity[]
+  memberships Membership[]
+  sessions    Session[]
+  invitations Invitation[] @relation("InvitationInviter")
+  auditEvents AuditEvent[] @relation("AuditEventActor")
+
+  acknowledgedAlerts SecurityAlert[] @relation("AlertAcknowledgedBy")
+  resolvedAlerts     SecurityAlert[] @relation("AlertResolvedBy")
+
+  createdSsoConnections SsoConnection[]      @relation("SsoConnectionCreator")
+  updatedSsoConnections SsoConnection[]      @relation("SsoConnectionEditor")
+  createdDomains        OrganizationDomain[]
+
+  createdPolicies   AuthorizationPolicy[]        @relation("PolicyCreator")
+  updatedPolicies   AuthorizationPolicy[]        @relation("PolicyEditor")
+  activatedPolicies AuthorizationPolicyVersion[] @relation("PolicyActivator")
+
+  mfaFactors    UserMfaFactor[]
+  recoveryCodes UserRecoveryCode[]
+  mfaChallenges UserMfaChallenge[]
+
+  @@map("users")
+}
+
+/// One way a user can prove who they are: a local login or an external account.
+model Identity {
+  id                 String    @id @default(uuid(7)) @db.Uuid
+  userId             String    @map("user_id") @db.Uuid
+  /// Stable key for exactly one issuer, such as "local" or "google".
+  provider           String    @db.VarChar(100)
+  /// The provider's permanent identifier for the account (the OIDC `sub`).
+  providerSubject    String    @map("provider_subject") @db.VarChar(255)
+  /// Name of the account at the provider, such as an email or username. It can
+  /// change, so it is for display only and never for matching.
+  providerIdentifier String?   @map("provider_identifier") @db.VarChar(320)
+  lastUsedAt         DateTime? @map("last_used_at") @db.Timestamptz(3)
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user               User                    @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  passwordCredential UserPasswordCredential?
+
+  @@unique([provider, providerSubject])
+  @@index([userId])
+  @@map("identities")
+}
+
+/// The password of a user's "local" identity. Removing the identity removes it.
+/// A separate table, so that loading a profile can never load a password hash.
+model UserPasswordCredential {
+  identityId   String   @id @map("identity_id") @db.Uuid
+  passwordHash String   @map("password_hash") @db.VarChar(255)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  identity Identity @relation(fields: [identityId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@map("user_password_credentials")
+}
+
+// ---------------------------------------------------------------------------
+// Organizations and memberships
+// ---------------------------------------------------------------------------
+
+enum OrganizationStatus {
+  ACTIVE
+  SUSPENDED
+
+  @@map("organization_status")
+}
+
+/// A customer of IdentityHub, and the tenant boundary.
+model Organization {
+  id        String             @id @default(uuid(7)) @db.Uuid
+  name      String             @db.VarChar(200)
+  /// Limited to a DNS label so it can become a subdomain.
+  slug      String             @unique @db.VarChar(63)
+  status    OrganizationStatus @default(ACTIVE)
+  /// Non-sensitive settings. Always a JSON object.
+  metadata  Json               @default("{}")
+  createdAt DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt DateTime?          @map("deleted_at") @db.Timestamptz(3)
+
+  memberships    Membership[]
+  applications   Application[]
+  subjectSectors SubjectSector[]
+  roles          Role[]
+  invitations    Invitation[]
+  endUsers       EndUser[]
+  policies       AuthorizationPolicy[]
+  ssoConnections SsoConnection[]
+  ssoPolicy      SsoPolicy?
+  domains        OrganizationDomain[]
+  auditEvents    AuditEvent[]
+  securityAlerts SecurityAlert[]
+
+  mfaPolicy            OrganizationMfaPolicy?
+  applicationMfaPolicy ApplicationMfaPolicy[]
+
+  @@map("organizations")
+}
+
+enum MembershipStatus {
+  INVITED
+  ACTIVE
+  SUSPENDED
+
+  @@map("membership_status")
+}
+
+/// A user's place in an organization.
+model Membership {
+  id             String           @id @default(uuid(7)) @db.Uuid
+  userId         String           @map("user_id") @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  status         MembershipStatus @default(INVITED)
+  /// Null until an invitation is accepted.
+  joinedAt       DateTime?        @map("joined_at") @db.Timestamptz(3)
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  roles    MembershipRole[]
+  sessions Session[]
+
+  @@unique([userId, organizationId])
+  @@unique([organizationId, id])
+  @@map("memberships")
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  /// Set when a newer invitation replaces one that ran out. Until then an
+  /// invitation past expiresAt is still stored as PENDING, so always compare
+  /// the date as well.
+  EXPIRED
+
+  @@map("invitation_status")
+}
+
+/// An offer to join an organization, sent to an email address that may not have
+/// an account yet. A partial unique index allows one PENDING invitation per
+/// organization and email.
+model Invitation {
+  id              String           @id @default(uuid(7)) @db.Uuid
+  organizationId  String           @map("organization_id") @db.Uuid
+  /// In normalized form, to compare with User.normalizedEmail.
+  invitedEmail    String           @map("invited_email") @db.VarChar(320)
+  tokenHash       String           @unique @map("token_hash") @db.VarChar(64)
+  status          InvitationStatus @default(PENDING)
+  invitedByUserId String           @map("invited_by_user_id") @db.Uuid
+  /// Counts the first delivery and every resend.
+  sendCount       Int              @default(1) @map("send_count")
+  lastSentAt      DateTime         @default(now()) @map("last_sent_at") @db.Timestamptz(3)
+  expiresAt       DateTime         @map("expires_at") @db.Timestamptz(3)
+  acceptedAt      DateTime?        @map("accepted_at") @db.Timestamptz(3)
+  revokedAt       DateTime?        @map("revoked_at") @db.Timestamptz(3)
+  createdAt       DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  invitedBy    User         @relation("InvitationInviter", fields: [invitedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  roles InvitationRole[]
+
+  @@unique([organizationId, id])
+  @@index([invitedByUserId])
+  @@map("invitations")
+}
+
+/// A role the invited person will receive. Like MembershipRole, both foreign
+/// keys share organizationId.
+model InvitationRole {
+  invitationId   String @map("invitation_id") @db.Uuid
+  roleId         String @map("role_id") @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+
+  invitation Invitation @relation(fields: [organizationId, invitationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  role       Role       @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([invitationId, roleId])
+  @@index([organizationId, roleId])
+  @@map("invitation_roles")
+}
+
+// ---------------------------------------------------------------------------
+// Applications
+// ---------------------------------------------------------------------------
+
+enum ApplicationType {
+  /// Server-rendered application. Can keep a secret.
+  WEB
+  /// Browser application. Public client.
+  SPA
+  /// Mobile or desktop application. Public client.
+  NATIVE
+  /// Service acting as itself. Can keep a secret.
+  MACHINE_TO_MACHINE
+
+  @@map("application_type")
+}
+
+enum ApplicationStatus {
+  ACTIVE
+  DISABLED
+
+  @@map("application_status")
+}
+
+enum OAuthGrantType {
+  AUTHORIZATION_CODE
+  REFRESH_TOKEN
+
+  @@map("oauth_grant_type")
+}
+
+enum TokenEndpointAuthMethod {
+  /// Public clients, which only name themselves.
+  NONE
+  CLIENT_SECRET_BASIC
+  CLIENT_SECRET_POST
+
+  @@map("token_endpoint_auth_method")
+}
+
+/// An application registered by an organization (an OAuth client).
+model Application {
+  id                            String                  @id @default(uuid(7)) @db.Uuid
+  organizationId                String                  @map("organization_id") @db.Uuid
+  name                          String                  @db.VarChar(200)
+  /// Public OAuth client identifier.
+  clientId                      String                  @unique @map("client_id") @db.VarChar(64)
+  /// Null for public clients, and for confidential clients without a secret yet.
+  clientSecretHash              String?                 @map("client_secret_hash") @db.VarChar(64)
+  clientSecretCreatedAt         DateTime?               @map("client_secret_created_at") @db.Timestamptz(3)
+  /// The secret before the last rotation, accepted until it expires.
+  previousClientSecretHash      String?                 @map("previous_client_secret_hash") @db.VarChar(64)
+  previousClientSecretExpiresAt DateTime?               @map("previous_client_secret_expires_at") @db.Timestamptz(3)
+  /// When the client last authenticated with a secret. Accurate to about 5 minutes.
+  clientSecretLastUsedAt        DateTime?               @map("client_secret_last_used_at") @db.Timestamptz(3)
+  applicationType               ApplicationType         @map("application_type")
+  status                        ApplicationStatus       @default(ACTIVE)
+  /// Compared by exact string match.
+  redirectUris                  String[]                @default([]) @map("redirect_uris")
+  grantTypes                    OAuthGrantType[]        @default([]) @map("grant_types")
+  /// The only method that the token endpoint accepts from this client.
+  tokenEndpointAuthMethod       TokenEndpointAuthMethod @map("token_endpoint_auth_method")
+  /// Set for pairwise subject identifiers, null for public ones. Never changes,
+  /// because that would give every end user a new identifier (trigger).
+  subjectSectorId               String?                 @map("subject_sector_id") @db.Uuid
+  createdAt                     DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                     DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  subjectSector SubjectSector? @relation(fields: [organizationId, subjectSectorId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  sessions           Session[]
+  endUserSessions    EndUserSession[]
+  authorizationCodes OAuthAuthorizationCode[]
+  scopes             OAuthScope[]
+  consents           OAuthConsent[]
+  roles              ApplicationRole[]
+  permissions        ApplicationPermission[]
+  policies           AuthorizationPolicy[]
+
+  mfaPolicy     ApplicationMfaPolicy?
+  mfaChallenges EndUserMfaChallenge[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, subjectSectorId])
+  @@map("applications")
+}
+
+/// Applications for which an end user has the same pairwise subject identifier.
+/// Rows never change (trigger).
+model SubjectSector {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  /// A host name shared on purpose, or the client ID of a single application.
+  identifier     String   @db.VarChar(253)
+  /// Key of the identifiers. Random, and stored here so that no change of
+  /// configuration can alter them.
+  secret         String   @db.VarChar(43)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  applications Application[]
+
+  @@unique([organizationId, identifier])
+  @@unique([organizationId, id])
+  @@map("subject_sectors")
+}
+
+// ---------------------------------------------------------------------------
+// Roles and permissions of members (control plane)
+// ---------------------------------------------------------------------------
+
+/// A named set of permissions within one organization.
+model Role {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  name           String   @db.VarChar(100)
+  key            String   @db.VarChar(100)
+  description    String?  @db.VarChar(500)
+  /// Created by IdentityHub for every organization, not by the customer.
+  isSystem       Boolean  @default(false) @map("is_system")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  permissions RolePermission[]
+  memberships MembershipRole[]
+  invitations InvitationRole[]
+
+  @@unique([organizationId, key])
+  @@unique([organizationId, id])
+  @@map("roles")
+}
+
+/// The global catalog of things a role can allow. Not tenant-owned.
+model Permission {
+  id          String   @id @default(uuid(7)) @db.Uuid
+  name        String   @db.VarChar(100)
+  /// "resource:action", such as "users:read".
+  key         String   @unique @db.VarChar(100)
+  description String?  @db.VarChar(500)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  roles RolePermission[]
+
+  @@map("permissions")
+}
+
+/// Has no organizationId: the role alone determines the tenant, because
+/// permissions are global.
+model RolePermission {
+  roleId       String   @map("role_id") @db.Uuid
+  permissionId String   @map("permission_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+  @@map("role_permissions")
+}
+
+/// Both foreign keys share organizationId, so the membership and the role must
+/// belong to the same organization.
+model MembershipRole {
+  membershipId   String   @map("membership_id") @db.Uuid
+  roleId         String   @map("role_id") @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  membership Membership @relation(fields: [organizationId, membershipId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  role       Role       @relation(fields: [organizationId, roleId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([membershipId, roleId])
+  @@index([organizationId, roleId])
+  @@map("membership_roles")
+}
+
+// ---------------------------------------------------------------------------
+// Administrative sessions (control plane)
+// ---------------------------------------------------------------------------
+
+/// Why a session was ended before it expired. Used by both kinds of sessions.
+enum SessionRevocationReason {
+  SIGNED_OUT
+  REVOKED_BY_OWNER
+  REVOKED_BY_ADMINISTRATOR
+  TOKEN_REUSE
+  PASSWORD_CHANGED
+  IDENTITY_REMOVED
+  ACCOUNT_SUSPENDED
+  ACCOUNT_DELETED
+  MEMBERSHIP_SUSPENDED
+  ORGANIZATION_DEACTIVATED
+  APPLICATION_DISABLED
+  /// Through the OAuth revocation endpoint.
+  REVOKED_BY_CLIENT
+  CONSENT_REVOKED
+  /// The authorization code that started it was used again.
+  CODE_REUSED
+  /// It began with a password, and the organization now requires single sign-on.
+  SSO_REQUIRED
+  /// It began through a connection that was disabled or deleted.
+  SSO_CONNECTION_DISABLED
+  /// A second factor was added, removed or reset elsewhere.
+  MFA_CHANGED
+  /// It had no second factor, and a policy now requires one.
+  MFA_REQUIRED
+
+  @@map("session_revocation_reason")
+}
+
+/// A session in the IdentityHub dashboard or developer console. Sessions in
+/// customer applications are EndUserSession. The id is not a credential.
+model Session {
+  id                    String                   @id @default(uuid(7)) @db.Uuid
+  userId                String                   @map("user_id") @db.Uuid
+  /// Set once the user is acting within an organization.
+  organizationId        String?                  @map("organization_id") @db.Uuid
+  /// Requires organizationId (enforced by a CHECK constraint).
+  applicationId         String?                  @map("application_id") @db.Uuid
+  /// When and how the user proved who they are, which refreshing does not
+  /// change. Null for sessions from before multi-factor authentication.
+  authenticatedAt       DateTime?                @map("authenticated_at") @db.Timestamptz(3)
+  /// Values of RFC 8176, such as "pwd". Only what was really used.
+  authenticationMethods String[]                 @default([]) @map("authentication_methods")
+  /// When a second factor was last verified in this session.
+  mfaVerifiedAt         DateTime?                @map("mfa_verified_at") @db.Timestamptz(3)
+  ipAddress             String?                  @map("ip_address") @db.Inet
+  userAgent             String?                  @map("user_agent")
+  createdAt             DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// Updated every few minutes at most, not on every request.
+  lastActivityAt        DateTime                 @default(now()) @map("last_active_at") @db.Timestamptz(3)
+  lastRefreshedAt       DateTime?                @map("last_refreshed_at") @db.Timestamptz(3)
+  /// The absolute limit, which never moves.
+  expiresAt             DateTime                 @map("expires_at") @db.Timestamptz(3)
+  /// Moves forward with each refresh, but never past expiresAt.
+  idleExpiresAt         DateTime                 @map("idle_expires_at") @db.Timestamptz(3)
+  revokedAt             DateTime?                @map("revoked_at") @db.Timestamptz(3)
+  revokedReason         SessionRevocationReason? @map("revoked_reason")
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  /// Organization context requires membership. Removing the member ends it.
+  membership  Membership?  @relation(fields: [userId, organizationId], references: [userId, organizationId], onDelete: Cascade, onUpdate: Restrict)
+  application Application? @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  refreshTokens RefreshToken[]
+  mfaChallenges UserMfaChallenge[]
+
+  @@index([userId, organizationId])
+  @@index([organizationId, applicationId])
+  @@map("sessions")
+}
+
+/// One token in a rotation chain. All tokens descended from the same sign-in
+/// share a familyId, so detected replay can revoke the whole chain.
+model RefreshToken {
+  id            String    @id @default(uuid(7)) @db.Uuid
+  sessionId     String    @map("session_id") @db.Uuid
+  familyId      String    @default(uuid(7)) @map("family_id") @db.Uuid
+  /// The token this one replaced. The unique constraint that includes it lets a
+  /// token be rotated only once, even when two requests race.
+  rotatedFromId String?   @map("rotated_from_id") @db.Uuid
+  tokenHash     String    @unique @map("token_hash") @db.VarChar(64)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt     DateTime  @map("expires_at") @db.Timestamptz(3)
+  /// When it was exchanged. Presenting a consumed token again is replay.
+  consumedAt    DateTime? @map("consumed_at") @db.Timestamptz(3)
+  revokedAt     DateTime? @map("revoked_at") @db.Timestamptz(3)
+
+  session     Session       @relation(fields: [sessionId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  /// Includes session and family, so a chain cannot cross either.
+  rotatedFrom RefreshToken? @relation("RefreshTokenRotation", fields: [sessionId, familyId, rotatedFromId], references: [sessionId, familyId, id], onDelete: NoAction, onUpdate: NoAction)
+  rotatedTo   RefreshToken? @relation("RefreshTokenRotation")
+
+  @@unique([sessionId, familyId, id])
+  @@unique([sessionId, familyId, rotatedFromId])
+  @@map("refresh_tokens")
+}
+
+// ---------------------------------------------------------------------------
+// End users (data plane; every record belongs to one organization)
+// ---------------------------------------------------------------------------
+
+enum EndUserStatus {
+  ACTIVE
+  SUSPENDED
+
+  @@map("end_user_status")
+}
+
+/// A person who signs in to an organization's applications. Belongs to exactly
+/// one organization and may use all of its applications. Credentials are
+/// deliberately not stored here.
+model EndUser {
+  id                    String        @id @default(uuid(7)) @db.Uuid
+  organizationId        String        @map("organization_id") @db.Uuid
+  /// As entered, for display and delivery.
+  email                 String        @db.VarChar(320)
+  /// Unique within the organization among users that are not deleted (partial
+  /// index). The same address in another organization is another person.
+  normalizedEmail       String        @map("normalized_email") @db.VarChar(320)
+  emailVerifiedAt       DateTime?     @map("email_verified_at") @db.Timestamptz(3)
+  /// Lowercase, never contains "@", and unique in the same way as the email.
+  username              String?       @db.VarChar(64)
+  name                  String?       @db.VarChar(200)
+  givenName             String?       @map("given_name") @db.VarChar(100)
+  familyName            String?       @map("family_name") @db.VarChar(100)
+  /// E.164. Not unique, because people share phones.
+  phoneNumber           String?       @map("phone_number") @db.VarChar(16)
+  phoneNumberVerifiedAt DateTime?     @map("phone_number_verified_at") @db.Timestamptz(3)
+  status                EndUserStatus @default(ACTIVE)
+  /// Optional OpenID Connect profile claims, such as locale and picture.
+  profile               Json          @default("{}")
+  /// The customer's own data about the user. Not meant for the user to see.
+  metadata              Json          @default("{}")
+  createdAt             DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt             DateTime?     @map("deleted_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  identities         EndUserIdentity[]
+  sessions           EndUserSession[]
+  authorizationCodes OAuthAuthorizationCode[]
+  consents           OAuthConsent[]
+  applicationRoles   EndUserRoleAssignment[]
+
+  mfaFactors    EndUserMfaFactor[]
+  recoveryCodes EndUserRecoveryCode[]
+  mfaChallenges EndUserMfaChallenge[]
+
+  @@unique([organizationId, id])
+  @@map("end_users")
+}
+
+/// One way an end user can sign in. The same external account may belong to a
+/// different end user in each organization.
+model EndUserIdentity {
+  id                  String    @id @default(uuid(7)) @db.Uuid
+  organizationId      String    @map("organization_id") @db.Uuid
+  endUserId           String    @map("end_user_id") @db.Uuid
+  /// Stable key for exactly one issuer, such as "local" or "google". For single
+  /// sign-on it is "sso:" and the ID of the connection (a CHECK constraint).
+  provider            String    @db.VarChar(100)
+  /// The connection it signs in through. Null for other providers.
+  ssoConnectionId     String?   @map("sso_connection_id") @db.Uuid
+  /// Who vouches for the subject. Set for single sign-on, and only then.
+  issuer              String?   @db.VarChar(1024)
+  /// The provider's permanent identifier for the account (the OIDC `sub`).
+  /// The only thing an identity is matched by.
+  providerSubject     String    @map("provider_subject") @db.VarChar(255)
+  /// The email the provider reported. For information only: accounts are never
+  /// matched or merged by it.
+  email               String?   @db.VarChar(320)
+  normalizedEmail     String?   @map("normalized_email") @db.VarChar(320)
+  emailVerifiedAt     DateTime? @map("email_verified_at") @db.Timestamptz(3)
+  /// The last sign-in through single sign-on.
+  lastAuthenticatedAt DateTime? @map("last_authenticated_at") @db.Timestamptz(3)
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  ssoConnection      SsoConnection?             @relation(fields: [organizationId, ssoConnectionId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  endUser            EndUser                    @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  passwordCredential EndUserPasswordCredential?
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, provider, providerSubject])
+  @@index([organizationId, endUserId, id])
+  @@index([organizationId, ssoConnectionId])
+  @@map("end_user_identities")
+}
+
+/// The password of an end user's "local" identity. Separate from
+/// UserPasswordCredential, so neither kind of sign-in can read the other's.
+model EndUserPasswordCredential {
+  identityId     String   @id @map("identity_id") @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  passwordHash   String   @map("password_hash") @db.VarChar(255)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  identity EndUserIdentity @relation(fields: [organizationId, identityId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([organizationId, identityId])
+  @@map("end_user_password_credentials")
+}
+
+enum EndUserSessionType {
+  /// Signed in through the API of the application's own client.
+  DIRECT
+  /// Signed in at the authorization server, in a browser. Has a cookie, and no
+  /// refresh tokens.
+  BROWSER
+  /// What a client received through OAuth. Limited to its scopes.
+  OAUTH
+
+  @@map("end_user_session_type")
+}
+
+/// An end user's session in one application. Both foreign keys share
+/// organizationId, so the user and the application belong to the same one. The
+/// id is an identifier, not a credential.
+model EndUserSession {
+  id                    String                   @id @default(uuid(7)) @db.Uuid
+  organizationId        String                   @map("organization_id") @db.Uuid
+  endUserId             String                   @map("end_user_id") @db.Uuid
+  applicationId         String                   @map("application_id") @db.Uuid
+  type                  EndUserSessionType       @default(DIRECT)
+  /// Keys of the scopes that the end user approved. Only for OAUTH.
+  scopes                String[]                 @default([])
+  /// Digest of the cookie. Only for BROWSER.
+  browserTokenHash      String?                  @unique @map("browser_token_hash") @db.VarChar(64)
+  /// When and how the end user proved who they are, which refreshing does not
+  /// change. Null for OAUTH sessions from before OpenID Connect, and when the
+  /// provider of a single sign-on did not say.
+  authenticatedAt       DateTime?                @map("authenticated_at") @db.Timestamptz(3)
+  /// Values of RFC 8176, such as "pwd".
+  authenticationMethods String[]                 @default([]) @map("authentication_methods")
+  /// When a second factor was last verified, and by whom. Null without one.
+  mfaVerifiedAt         DateTime?                @map("mfa_verified_at") @db.Timestamptz(3)
+  mfaSource             MfaSource?               @map("mfa_source")
+  /// The connection it began through. Null when it began with a password.
+  ssoConnectionId       String?                  @map("sso_connection_id") @db.Uuid
+  ipAddress             String?                  @map("ip_address") @db.Inet
+  userAgent             String?                  @map("user_agent")
+  createdAt             DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastActivityAt        DateTime                 @default(now()) @map("last_activity_at") @db.Timestamptz(3)
+  lastRefreshedAt       DateTime?                @map("last_refreshed_at") @db.Timestamptz(3)
+  /// The absolute limit, which never moves.
+  expiresAt             DateTime                 @map("expires_at") @db.Timestamptz(3)
+  /// Moves forward with each refresh, but never past expiresAt.
+  idleExpiresAt         DateTime                 @map("idle_expires_at") @db.Timestamptz(3)
+  revokedAt             DateTime?                @map("revoked_at") @db.Timestamptz(3)
+  revokedReason         SessionRevocationReason? @map("revoked_reason")
+
+  endUser     EndUser     @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  application Application @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  ssoConnection SsoConnection? @relation(fields: [organizationId, ssoConnectionId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  refreshTokens      EndUserRefreshToken[]
+  authorizationCodes OAuthAuthorizationCode[]
+  mfaChallenges      EndUserMfaChallenge[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, endUserId])
+  @@index([organizationId, applicationId])
+  @@index([organizationId, ssoConnectionId])
+  @@map("end_user_sessions")
+}
+
+/// Works like RefreshToken, for end users. A separate table, so a token of one
+/// domain cannot be looked up or accepted in the other.
+model EndUserRefreshToken {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  sessionId      String    @map("session_id") @db.Uuid
+  familyId       String    @default(uuid(7)) @map("family_id") @db.Uuid
+  /// The token this one replaced. A token can be rotated only once.
+  rotatedFromId  String?   @map("rotated_from_id") @db.Uuid
+  tokenHash      String    @unique @map("token_hash") @db.VarChar(64)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz(3)
+  /// When it was exchanged. Presenting a consumed token again is replay.
+  consumedAt     DateTime? @map("consumed_at") @db.Timestamptz(3)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(3)
+
+  session     EndUserSession       @relation(fields: [organizationId, sessionId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  rotatedFrom EndUserRefreshToken? @relation("EndUserRefreshTokenRotation", fields: [sessionId, familyId, rotatedFromId], references: [sessionId, familyId, id], onDelete: NoAction, onUpdate: NoAction)
+  rotatedTo   EndUserRefreshToken? @relation("EndUserRefreshTokenRotation")
+
+  @@unique([sessionId, familyId, id])
+  @@unique([sessionId, familyId, rotatedFromId])
+  @@map("end_user_refresh_tokens")
+}
+
+// ---------------------------------------------------------------------------
+// Roles and permissions of end users (data plane)
+//
+// Defined by the customer, separately for each application. Every foreign key
+// includes organizationId and applicationId, so nothing can link two
+// applications. Unrelated to Role and Permission. See
+// docs/authorization-architecture.md.
+// ---------------------------------------------------------------------------
+
+/// A named set of permissions in one application.
+model ApplicationRole {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @map("application_id") @db.Uuid
+  /// What the application's code refers to. Never changes.
+  key            String   @db.VarChar(100)
+  name           String   @db.VarChar(100)
+  description    String?  @db.VarChar(500)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  application Application @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  permissions ApplicationRolePermission[]
+  assignments EndUserRoleAssignment[]
+
+  @@unique([applicationId, key])
+  @@unique([organizationId, applicationId, id])
+  @@map("application_roles")
+}
+
+/// Something the application lets people do. Only the application knows what it
+/// means.
+model ApplicationPermission {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @map("application_id") @db.Uuid
+  /// "resource:action", such as "orders:read". Never changes.
+  key            String   @db.VarChar(100)
+  name           String   @db.VarChar(100)
+  description    String?  @db.VarChar(500)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  application Application @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  roles  ApplicationRolePermission[]
+  scopes OAuthScope[]
+
+  @@unique([applicationId, key])
+  @@unique([organizationId, applicationId, id])
+  @@map("application_permissions")
+}
+
+/// Both foreign keys share the organization and application, so a role can only
+/// have permissions of its own application.
+model ApplicationRolePermission {
+  roleId         String   @map("role_id") @db.Uuid
+  permissionId   String   @map("permission_id") @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @map("application_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  role       ApplicationRole       @relation(fields: [organizationId, applicationId, roleId], references: [organizationId, applicationId, id], onDelete: Cascade, onUpdate: Restrict, map: "application_role_permissions_role_fkey")
+  /// NoAction refuses to delete a permission in use, but unlike Restrict still
+  /// lets an application be deleted with everything in it.
+  permission ApplicationPermission @relation(fields: [organizationId, applicationId, permissionId], references: [organizationId, applicationId, id], onDelete: NoAction, onUpdate: Restrict, map: "application_role_permissions_permission_fkey")
+
+  @@id([roleId, permissionId])
+  @@index([organizationId, applicationId, permissionId])
+  @@map("application_role_permissions")
+}
+
+/// Gives an end user a role in one application. The shared organizationId means
+/// that the end user belongs to the organization that owns the application.
+model EndUserRoleAssignment {
+  endUserId      String   @map("end_user_id") @db.Uuid
+  roleId         String   @map("role_id") @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @map("application_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  endUser EndUser         @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  role    ApplicationRole @relation(fields: [organizationId, applicationId, roleId], references: [organizationId, applicationId, id], onDelete: Cascade, onUpdate: Restrict, map: "end_user_role_assignments_role_fkey")
+
+  @@id([endUserId, roleId])
+  @@index([organizationId, endUserId, applicationId])
+  @@index([organizationId, applicationId, roleId])
+  @@map("end_user_role_assignments")
+}
+
+// ---------------------------------------------------------------------------
+// Authorization policies (both planes)
+//
+// Conditions under which a permission may be used. A policy never gives a
+// permission. See docs/abac-architecture.md.
+// ---------------------------------------------------------------------------
+
+enum PolicyDomain {
+  /// For members of the organization.
+  CONTROL_PLANE
+  /// For end users of one application.
+  DATA_PLANE
+
+  @@map("policy_domain")
+}
+
+enum PolicyEffect {
+  ALLOW
+  DENY
+
+  @@map("policy_effect")
+}
+
+enum PolicyStatus {
+  /// Never activated.
+  DRAFT
+  ACTIVE
+  DISABLED
+
+  @@map("policy_status")
+}
+
+/// The effect and condition here are a draft. Decisions are made only from the
+/// active version.
+model AuthorizationPolicy {
+  id              String       @id @default(uuid(7)) @db.Uuid
+  organizationId  String       @map("organization_id") @db.Uuid
+  /// Set for DATA_PLANE, and only then (a CHECK constraint).
+  applicationId   String?      @map("application_id") @db.Uuid
+  domain          PolicyDomain
+  /// Unique in the organization among policies that are not deleted (partial
+  /// index). Never changes.
+  key             String       @db.VarChar(100)
+  name            String       @db.VarChar(100)
+  description     String?      @db.VarChar(500)
+  /// The permission whose use is limited, such as "applications:update".
+  action          String       @db.VarChar(100)
+  status          PolicyStatus @default(DRAFT)
+  effect          PolicyEffect
+  /// Null means always.
+  condition       Json?
+  /// Counts edits, so that nobody activates something they have not seen.
+  revision        Int          @default(1)
+  activeVersionId String?      @map("active_version_id") @db.Uuid
+  createdByUserId String       @map("created_by_user_id") @db.Uuid
+  updatedByUserId String       @map("updated_by_user_id") @db.Uuid
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt       DateTime?    @map("deleted_at") @db.Timestamptz(3)
+
+  organization  Organization                @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  application   Application?                @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  /// Both columns, so that the version is one of this policy.
+  activeVersion AuthorizationPolicyVersion? @relation("ActivePolicyVersion", fields: [id, activeVersionId], references: [policyId, id], onDelete: Restrict, onUpdate: Restrict)
+  createdBy     User                        @relation("PolicyCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  updatedBy     User                        @relation("PolicyEditor", fields: [updatedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  versions AuthorizationPolicyVersion[] @relation("PolicyVersions")
+
+  @@unique([organizationId, id])
+  @@unique([id, activeVersionId])
+  @@index([organizationId, action])
+  @@index([organizationId, applicationId])
+  @@index([createdByUserId])
+  @@index([updatedByUserId])
+  @@map("authorization_policies")
+}
+
+/// What a policy said when it was activated. A trigger rejects every change.
+model AuthorizationPolicyVersion {
+  id                String       @id @default(uuid(7)) @db.Uuid
+  organizationId    String       @map("organization_id") @db.Uuid
+  policyId          String       @map("policy_id") @db.Uuid
+  /// 1, 2, 3 and so on, for each policy.
+  version           Int
+  effect            PolicyEffect
+  condition         Json?
+  activatedByUserId String       @map("activated_by_user_id") @db.Uuid
+  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  policy      AuthorizationPolicy  @relation("PolicyVersions", fields: [organizationId, policyId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  activeFor   AuthorizationPolicy? @relation("ActivePolicyVersion")
+  activatedBy User                 @relation("PolicyActivator", fields: [activatedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([policyId, version])
+  @@unique([policyId, id])
+  @@index([activatedByUserId])
+  @@map("authorization_policy_versions")
+}
+
+// ---------------------------------------------------------------------------
+// OAuth (data plane)
+// ---------------------------------------------------------------------------
+
+/// RFC 9700 rules out "plain", so it cannot be represented.
+enum PkceChallengeMethod {
+  S256
+
+  @@map("pkce_challenge_method")
+}
+
+/// A short-lived, single-use code for an end user. The shared organizationId ties
+/// the application and the end user to the same organization.
+model OAuthAuthorizationCode {
+  id                    String              @id @default(uuid(7)) @db.Uuid
+  organizationId        String              @map("organization_id") @db.Uuid
+  applicationId         String              @map("application_id") @db.Uuid
+  endUserId             String              @map("end_user_id") @db.Uuid
+  codeHash              String              @unique @map("code_hash") @db.VarChar(64)
+  redirectUri           String              @map("redirect_uri")
+  scopes                String[]            @default([])
+  codeChallenge         String              @map("code_challenge") @db.VarChar(43)
+  codeChallengeMethod   PkceChallengeMethod @default(S256) @map("code_challenge_method")
+  /// From the authorization request, for the ID token. Cleared when used.
+  nonce                 String?             @db.VarChar(500)
+  /// Copied from the sign-in that the code is based on.
+  authenticatedAt       DateTime?           @map("authenticated_at") @db.Timestamptz(3)
+  authenticationMethods String[]            @default([]) @map("authentication_methods")
+  /// When a second factor was last verified, and by whom. Null without one.
+  mfaVerifiedAt         DateTime?           @map("mfa_verified_at") @db.Timestamptz(3)
+  mfaSource             MfaSource?          @map("mfa_source")
+  ssoConnectionId       String?             @map("sso_connection_id") @db.Uuid
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt             DateTime            @map("expires_at") @db.Timestamptz(3)
+  consumedAt            DateTime?           @map("consumed_at") @db.Timestamptz(3)
+  /// The session it was exchanged for, which ends if the code is used again.
+  sessionId             String?             @map("session_id") @db.Uuid
+
+  ssoConnection SsoConnection?  @relation(fields: [organizationId, ssoConnectionId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  session       EndUserSession? @relation(fields: [organizationId, sessionId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  application   Application     @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  endUser       EndUser         @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([organizationId, applicationId])
+  @@index([organizationId, endUserId])
+  @@index([sessionId])
+  @@index([organizationId, ssoConnectionId])
+  @@map("oauth_authorization_codes")
+}
+
+/// Something a client can ask an end user for. Defined by the customer for each
+/// application, and limits the client, not the person.
+model OAuthScope {
+  id             String   @id @default(uuid(7)) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  applicationId  String   @map("application_id") @db.Uuid
+  /// "resource:action", such as "orders:read", or a scope of OpenID Connect:
+  /// "openid", "profile" or "email". Never changes.
+  key            String   @db.VarChar(100)
+  /// Shown to end users when they are asked for consent.
+  description    String   @db.VarChar(200)
+  /// When set, only end users with this permission can grant the scope.
+  permissionId   String?  @map("permission_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  application Application            @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  permission  ApplicationPermission? @relation(fields: [organizationId, applicationId, permissionId], references: [organizationId, applicationId, id], onDelete: Restrict, onUpdate: Restrict, map: "oauth_scopes_permission_fkey")
+
+  consents OAuthConsentScope[]
+
+  @@unique([applicationId, key])
+  @@unique([organizationId, applicationId, id])
+  @@index([permissionId])
+  @@map("oauth_scopes")
+}
+
+/// What an end user has allowed one client to do. One record for each pair,
+/// which is reused when consent is given again.
+model OAuthConsent {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  applicationId  String    @map("application_id") @db.Uuid
+  endUserId      String    @map("end_user_id") @db.Uuid
+  /// When the scopes were last approved.
+  grantedAt      DateTime  @map("granted_at") @db.Timestamptz(3)
+  /// Set while the consent is not in force.
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  application Application @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  endUser     EndUser     @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  scopes OAuthConsentScope[]
+
+  @@unique([endUserId, applicationId])
+  @@unique([organizationId, applicationId, id])
+  @@index([organizationId, applicationId])
+  @@map("oauth_consents")
+}
+
+/// Both foreign keys share the organization and application, so a consent can
+/// only cover scopes of its own application.
+model OAuthConsentScope {
+  consentId      String @map("consent_id") @db.Uuid
+  scopeId        String @map("scope_id") @db.Uuid
+  organizationId String @map("organization_id") @db.Uuid
+  applicationId  String @map("application_id") @db.Uuid
+
+  consent OAuthConsent @relation(fields: [organizationId, applicationId, consentId], references: [organizationId, applicationId, id], onDelete: Cascade, onUpdate: Restrict, map: "oauth_consent_scopes_consent_fkey")
+  scope   OAuthScope   @relation(fields: [organizationId, applicationId, scopeId], references: [organizationId, applicationId, id], onDelete: Cascade, onUpdate: Restrict, map: "oauth_consent_scopes_scope_fkey")
+
+  @@id([consentId, scopeId])
+  @@index([scopeId])
+  @@map("oauth_consent_scopes")
+}
+
+// ---------------------------------------------------------------------------
+// Single sign-on (data plane, configured by members)
+//
+// An organization's own identity providers, for its end users. Never for the
+// members who manage it. See docs/sso-architecture.md.
+// ---------------------------------------------------------------------------
+
+enum SsoProtocol {
+  OIDC
+  SAML
+
+  @@map("sso_protocol")
+}
+
+/// For people to recognize a connection by. Changes nothing about how it works.
+enum SsoProviderType {
+  ENTRA_ID
+  OKTA
+  GOOGLE_WORKSPACE
+  OTHER
+
+  @@map("sso_provider_type")
+}
+
+enum SsoConnectionStatus {
+  /// Never activated.
+  DRAFT
+  ACTIVE
+  DISABLED
+
+  @@map("sso_connection_status")
+}
+
+/// An external identity provider that an organization's end users sign in with.
+/// CHECK constraints keep the fields of each protocol apart, and require all of
+/// them while the connection is active.
+model SsoConnection {
+  id                    String                   @id @default(uuid(7)) @db.Uuid
+  organizationId        String                   @map("organization_id") @db.Uuid
+  /// Shown to end users when it is the default, and unique among connections
+  /// that are not deleted (partial index).
+  name                  String                   @db.VarChar(100)
+  protocol              SsoProtocol
+  providerType          SsoProviderType          @default(OTHER) @map("provider_type")
+  status                SsoConnectionStatus      @default(DRAFT)
+  /// The OpenID Connect issuer, or the entity ID of the SAML identity provider.
+  /// Compared exactly.
+  issuer                String?                  @db.VarChar(1024)
+  // OpenID Connect
+  clientId              String?                  @map("client_id") @db.VarChar(255)
+  /// Encrypted, because it must be sent to the provider. The key is not in the
+  /// database. See secret-box.js.
+  clientSecretEncrypted String?                  @map("client_secret_encrypted")
+  clientSecretUpdatedAt DateTime?                @map("client_secret_updated_at") @db.Timestamptz(3)
+  clientAuthMethod      TokenEndpointAuthMethod? @map("client_auth_method")
+  scopes                String[]                 @default([])
+  /// Whether to ask the UserInfo endpoint for attributes too.
+  usesUserInfo          Boolean                  @default(false) @map("uses_user_info")
+  // SAML
+  ssoUrl                String?                  @map("sso_url") @db.VarChar(2000)
+  /// PEM. Several, so that the provider can replace its key without a gap.
+  signingCertificates   String[]                 @default([]) @map("signing_certificates")
+  /// The attribute that identifies a person, instead of the NameID.
+  subjectAttribute      String?                  @map("subject_attribute") @db.VarChar(255)
+  // Both
+  /// Which claim or attribute fills which field of an end user.
+  attributeMapping      Json                     @default("{}") @map("attribute_mapping")
+  /// Whether people without an account get one when they first sign in.
+  createsEndUsers       Boolean                  @default(false) @map("creates_end_users")
+  /// Whether each sign-in overwrites the names and picture.
+  updatesProfiles       Boolean                  @default(false) @map("updates_profiles")
+  /// What the provider must say for its own second factor to count here: any of
+  /// these `amr` values, or any of these `acr` values or SAML context classes.
+  /// Empty means that it never counts.
+  trustedMfaMethods     String[]                 @default([]) @map("trusted_mfa_methods")
+  trustedMfaContexts    String[]                 @default([]) @map("trusted_mfa_contexts")
+  createdByUserId       String                   @map("created_by_user_id") @db.Uuid
+  updatedByUserId       String                   @map("updated_by_user_id") @db.Uuid
+  createdAt             DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime                 @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt             DateTime?                @map("deleted_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  createdBy    User         @relation("SsoConnectionCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  updatedBy    User         @relation("SsoConnectionEditor", fields: [updatedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  identities         EndUserIdentity[]
+  sessions           EndUserSession[]
+  authorizationCodes OAuthAuthorizationCode[]
+  domains            OrganizationDomain[]
+  defaultFor         SsoPolicy[]
+  mfaChallenges      EndUserMfaChallenge[]
+
+  @@unique([organizationId, id])
+  @@index([createdByUserId])
+  @@index([updatedByUserId])
+  @@map("sso_connections")
+}
+
+enum SsoEnforcement {
+  /// Passwords and single sign-on both work.
+  OPTIONAL
+  /// Only single sign-on works, in every application of the organization.
+  REQUIRED
+
+  @@map("sso_enforcement")
+}
+
+/// How an organization uses single sign-on. Without a row it is optional, and
+/// there is no default connection.
+model SsoPolicy {
+  organizationId      String         @id @map("organization_id") @db.Uuid
+  enforcement         SsoEnforcement @default(OPTIONAL)
+  /// For people whose email domain does not lead to a connection.
+  defaultConnectionId String?        @map("default_connection_id") @db.Uuid
+  updatedAt           DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization      Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  defaultConnection SsoConnection? @relation(fields: [organizationId, defaultConnectionId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([organizationId, defaultConnectionId])
+  @@map("sso_policies")
+}
+
+/// An email domain of an organization. Anyone can claim one, and it does nothing
+/// until it is verified. Only one organization can have it verified (partial
+/// unique index).
+model OrganizationDomain {
+  id                String    @id @default(uuid(7)) @db.Uuid
+  organizationId    String    @map("organization_id") @db.Uuid
+  /// Lowercase ASCII, without a final dot.
+  domain            String    @db.VarChar(253)
+  /// Published in the DNS, so it is not a secret.
+  verificationToken String    @map("verification_token") @db.VarChar(43)
+  verifiedAt        DateTime? @map("verified_at") @db.Timestamptz(3)
+  /// Where people with an address in this domain sign in.
+  ssoConnectionId   String?   @map("sso_connection_id") @db.Uuid
+  createdByUserId   String    @map("created_by_user_id") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization  Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  ssoConnection SsoConnection? @relation(fields: [organizationId, ssoConnectionId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+  createdBy     User           @relation(fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, domain])
+  @@index([organizationId, ssoConnectionId])
+  @@index([createdByUserId])
+  @@map("organization_domains")
+}
+
+// ---------------------------------------------------------------------------
+// Multi-factor authentication
+//
+// Everything exists twice, once for each identity domain, so that no factor,
+// code or challenge can belong to both or be looked up in the wrong one.
+// ---------------------------------------------------------------------------
+
+enum MfaFactorType {
+  TOTP
+
+  @@map("mfa_factor_type")
+}
+
+enum MfaFactorStatus {
+  /// The secret was shown, and nobody has proved yet that they have it.
+  PENDING
+  ACTIVE
+  DISABLED
+
+  @@map("mfa_factor_status")
+}
+
+enum MfaChallengePurpose {
+  /// The first factor was accepted, and the second is still missing.
+  SIGN_IN
+  /// The same, but the account must set up its second factor first.
+  ENROLLMENT
+  /// Raises a session that already exists.
+  STEP_UP
+
+  @@map("mfa_challenge_purpose")
+}
+
+/// Who verified the second factor of an end user.
+enum MfaSource {
+  IDENTITYHUB
+  /// The identity provider said so, and its connection trusts that.
+  IDENTITY_PROVIDER
+
+  @@map("mfa_source")
+}
+
+enum MemberMfaRequirement {
+  OPTIONAL
+  /// For members who hold a permission that changes something.
+  ADMINISTRATORS
+  EVERYONE
+
+  @@map("member_mfa_requirement")
+}
+
+enum EndUserMfaRequirement {
+  OPTIONAL
+  REQUIRED
+
+  @@map("end_user_mfa_requirement")
+}
+
+/// The second factor of an administrative user.
+model UserMfaFactor {
+  id              String          @id @default(uuid(7)) @db.Uuid
+  userId          String          @map("user_id") @db.Uuid
+  type            MfaFactorType   @default(TOTP)
+  status          MfaFactorStatus @default(PENDING)
+  /// Encrypted by secret-box.js, whose format names the key. Null once disabled.
+  secretEncrypted String?         @map("secret_encrypted")
+  /// The last accepted time step. Codes of this step and before are refused.
+  lastUsedStep    BigInt?         @map("last_used_step")
+  lastUsedAt      DateTime?       @map("last_used_at") @db.Timestamptz(3)
+  /// Wrong codes in a row, of any kind, and until when no attempt is accepted.
+  failedAttempts  Int             @default(0) @map("failed_attempts")
+  lockedUntil     DateTime?       @map("locked_until") @db.Timestamptz(3)
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+  verifiedAt      DateTime?       @map("verified_at") @db.Timestamptz(3)
+  disabledAt      DateTime?       @map("disabled_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([userId])
+  @@map("user_mfa_factors")
+}
+
+/// Works once, instead of a code from the authenticator.
+model UserRecoveryCode {
+  id        String    @id @default(uuid(7)) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  codeHash  String    @map("code_hash") @db.VarChar(64)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([userId, codeHash])
+  @@map("user_recovery_codes")
+}
+
+/// Proves that an administrative user passed the first factor. Grants nothing.
+model UserMfaChallenge {
+  id                    String              @id @default(uuid(7)) @db.Uuid
+  userId                String              @map("user_id") @db.Uuid
+  /// Digest of the token that the client holds. It is not an access token.
+  tokenHash             String              @unique @map("token_hash") @db.VarChar(64)
+  purpose               MfaChallengePurpose
+  /// The session to raise. Only for STEP_UP.
+  sessionId             String?             @map("session_id") @db.Uuid
+  /// The first factor, for the session that follows. Only without a session.
+  authenticatedAt       DateTime?           @map("authenticated_at") @db.Timestamptz(3)
+  authenticationMethods String[]            @default([]) @map("authentication_methods")
+  failedAttempts        Int                 @default(0) @map("failed_attempts")
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt             DateTime            @map("expires_at") @db.Timestamptz(3)
+  consumedAt            DateTime?           @map("consumed_at") @db.Timestamptz(3)
+
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  session Session? @relation(fields: [sessionId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([userId])
+  @@index([sessionId])
+  @@map("user_mfa_challenges")
+}
+
+/// The second factor of an end user, for every application of the organization.
+model EndUserMfaFactor {
+  id              String          @id @default(uuid(7)) @db.Uuid
+  organizationId  String          @map("organization_id") @db.Uuid
+  endUserId       String          @map("end_user_id") @db.Uuid
+  type            MfaFactorType   @default(TOTP)
+  status          MfaFactorStatus @default(PENDING)
+  /// Encrypted by secret-box.js, whose format names the key. Null once disabled.
+  secretEncrypted String?         @map("secret_encrypted")
+  /// The last accepted time step. Codes of this step and before are refused.
+  lastUsedStep    BigInt?         @map("last_used_step")
+  lastUsedAt      DateTime?       @map("last_used_at") @db.Timestamptz(3)
+  /// Wrong codes in a row, of any kind, and until when no attempt is accepted.
+  failedAttempts  Int             @default(0) @map("failed_attempts")
+  lockedUntil     DateTime?       @map("locked_until") @db.Timestamptz(3)
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+  verifiedAt      DateTime?       @map("verified_at") @db.Timestamptz(3)
+  disabledAt      DateTime?       @map("disabled_at") @db.Timestamptz(3)
+
+  endUser EndUser @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([organizationId, endUserId])
+  @@map("end_user_mfa_factors")
+}
+
+/// Works once, instead of a code from the authenticator.
+model EndUserRecoveryCode {
+  id             String    @id @default(uuid(7)) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  endUserId      String    @map("end_user_id") @db.Uuid
+  codeHash       String    @map("code_hash") @db.VarChar(64)
+  usedAt         DateTime? @map("used_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  endUser EndUser @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([organizationId, endUserId, codeHash])
+  @@map("end_user_recovery_codes")
+}
+
+/// The same for an end user, in one application.
+model EndUserMfaChallenge {
+  id                    String              @id @default(uuid(7)) @db.Uuid
+  organizationId        String              @map("organization_id") @db.Uuid
+  endUserId             String              @map("end_user_id") @db.Uuid
+  applicationId         String              @map("application_id") @db.Uuid
+  /// The kind of session that may follow.
+  sessionType           EndUserSessionType  @map("session_type")
+  /// Digest of the token that the client holds. It is not an access token.
+  tokenHash             String              @unique @map("token_hash") @db.VarChar(64)
+  purpose               MfaChallengePurpose
+  /// The session to raise. Only for STEP_UP.
+  sessionId             String?             @map("session_id") @db.Uuid
+  /// The first factor, for the session that follows. Only without a session.
+  authenticatedAt       DateTime?           @map("authenticated_at") @db.Timestamptz(3)
+  authenticationMethods String[]            @default([]) @map("authentication_methods")
+  ssoConnectionId       String?             @map("sso_connection_id") @db.Uuid
+  failedAttempts        Int                 @default(0) @map("failed_attempts")
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt             DateTime            @map("expires_at") @db.Timestamptz(3)
+  consumedAt            DateTime?           @map("consumed_at") @db.Timestamptz(3)
+
+  endUser       EndUser         @relation(fields: [organizationId, endUserId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  application   Application     @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  session       EndUserSession? @relation(fields: [organizationId, sessionId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+  ssoConnection SsoConnection?  @relation(fields: [organizationId, ssoConnectionId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([organizationId, endUserId])
+  @@index([organizationId, applicationId])
+  @@index([organizationId, sessionId])
+  @@index([organizationId, ssoConnectionId])
+  @@map("end_user_mfa_challenges")
+}
+
+/// Who needs a second factor in an organization. Without a row nobody does.
+model OrganizationMfaPolicy {
+  organizationId     String                @id @map("organization_id") @db.Uuid
+  memberRequirement  MemberMfaRequirement  @default(OPTIONAL) @map("member_requirement")
+  /// Until then, members without a factor can still sign in.
+  memberGraceEndsAt  DateTime?             @map("member_grace_ends_at") @db.Timestamptz(3)
+  endUserRequirement EndUserMfaRequirement @default(OPTIONAL) @map("end_user_requirement")
+  endUserGraceEndsAt DateTime?             @map("end_user_grace_ends_at") @db.Timestamptz(3)
+  updatedAt          DateTime              @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@map("organization_mfa_policies")
+}
+
+/// What one application requires on top. It can add to the policy of the
+/// organization, and never takes anything away from it.
+model ApplicationMfaPolicy {
+  applicationId      String                @id @map("application_id") @db.Uuid
+  organizationId     String                @map("organization_id") @db.Uuid
+  endUserRequirement EndUserMfaRequirement @default(OPTIONAL) @map("end_user_requirement")
+  endUserGraceEndsAt DateTime?             @map("end_user_grace_ends_at") @db.Timestamptz(3)
+  updatedAt          DateTime              @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  application  Application  @relation(fields: [organizationId, applicationId], references: [organizationId, id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([organizationId, applicationId])
+  @@map("application_mfa_policies")
+}
+
+// ---------------------------------------------------------------------------
+// Audit
+// ---------------------------------------------------------------------------
+
+/// Who did it. The two kinds of accounts are never mixed.
+enum AuditActorType {
+  USER
+  END_USER
+  API_CLIENT
+  SYSTEM
+  /// Nobody proved who they are.
+  ANONYMOUS
+
+  @@map("audit_actor_type")
+}
+
+enum AuditCategory {
+  AUTHENTICATION
+  AUTHORIZATION
+  ORGANIZATION
+  MEMBERSHIP
+  IDENTITY
+  APPLICATION
+  SESSION
+  TOKEN
+  OAUTH
+  OIDC
+  SSO
+  MFA
+  SECURITY
+
+  @@map("audit_category")
+}
+
+enum AuditOutcome {
+  SUCCESS
+  FAILURE
+  DENIED
+
+  @@map("audit_outcome")
+}
+
+enum AuditSeverity {
+  INFO
+  NOTICE
+  WARNING
+  CRITICAL
+
+  @@map("audit_severity")
+}
+
+/// Append-only: a trigger rejects UPDATE and DELETE. Restrict keeps the actor
+/// and organization of every event resolvable.
+model AuditEvent {
+  id             String         @id @default(uuid(7)) @db.Uuid
+  /// Null for platform-level events, which no organization can see.
+  organizationId String?        @map("organization_id") @db.Uuid
+  actorType      AuditActorType @map("actor_type")
+  /// Its meaning depends on actorType. Null for SYSTEM and ANONYMOUS.
+  actorId        String?        @map("actor_id") @db.Uuid
+  /// The same as actorId when an administrative user acted, with a foreign key.
+  actorUserId    String?        @map("actor_user_id") @db.Uuid
+  eventType      String         @map("event_type") @db.VarChar(100)
+  category       AuditCategory
+  outcome        AuditOutcome
+  severity       AuditSeverity
+  resourceType   String?        @map("resource_type") @db.VarChar(100)
+  /// Not a foreign key: the event outlives the resource.
+  resourceId     String?        @map("resource_id") @db.VarChar(255)
+  /// The application it happened in, if any. Not a foreign key either.
+  applicationId  String?        @map("application_id") @db.Uuid
+  sessionId      String?        @map("session_id") @db.Uuid
+  requestId      String?        @map("request_id") @db.VarChar(64)
+  ipAddress      String?        @map("ip_address") @db.Inet
+  userAgent      String?        @map("user_agent")
+  metadata       Json           @default("{}")
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  organization Organization?   @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  actor        User?           @relation("AuditEventActor", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  alerts       SecurityAlert[]
+
+  @@index([organizationId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([actorUserId, createdAt(sort: Desc)])
+  @@index([organizationId, actorId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([organizationId, category, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([organizationId, eventType, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([organizationId, resourceType, resourceId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([organizationId, applicationId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([organizationId, requestId])
+  /// For the rules of security monitoring, which look at all organizations.
+  @@index([eventType, createdAt])
+  @@map("audit_events")
+}
+
+enum SecurityAlertStatus {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+
+  @@map("security_alert_status")
+}
+
+/// What a monitoring rule found in the audit events. At most one that is not
+/// resolved for each rule and subject (partial unique index).
+model SecurityAlert {
+  id                   String              @id @default(uuid(7)) @db.Uuid
+  /// Null when it concerns no single organization, such as an administrator's account.
+  organizationId       String?             @map("organization_id") @db.Uuid
+  /// The key of a rule in alert-rules.js.
+  rule                 String              @db.VarChar(50)
+  severity             AuditSeverity
+  status               SecurityAlertStatus @default(OPEN)
+  subjectType          String              @map("subject_type") @db.VarChar(100)
+  subjectId            String              @map("subject_id") @db.VarChar(255)
+  /// Matching events in the window of the rule, at most.
+  eventCount           Int                 @map("event_count")
+  firstEventAt         DateTime            @map("first_event_at") @db.Timestamptz(3)
+  lastEventAt          DateTime            @map("last_event_at") @db.Timestamptz(3)
+  lastEventId          String              @map("last_event_id") @db.Uuid
+  detectedAt           DateTime            @default(now()) @map("detected_at") @db.Timestamptz(3)
+  acknowledgedAt       DateTime?           @map("acknowledged_at") @db.Timestamptz(3)
+  acknowledgedByUserId String?             @map("acknowledged_by_user_id") @db.Uuid
+  resolvedAt           DateTime?           @map("resolved_at") @db.Timestamptz(3)
+  resolvedByUserId     String?             @map("resolved_by_user_id") @db.Uuid
+  updatedAt            DateTime            @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  lastEvent      AuditEvent    @relation(fields: [lastEventId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  acknowledgedBy User?         @relation("AlertAcknowledgedBy", fields: [acknowledgedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  resolvedBy     User?         @relation("AlertResolvedBy", fields: [resolvedByUserId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([organizationId, status, id(sort: Desc)])
+  @@index([lastEventId])
+  @@index([acknowledgedByUserId])
+  @@index([resolvedByUserId])
+  @@map("security_alerts")
+}

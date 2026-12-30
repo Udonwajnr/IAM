@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build output and caches
+.next/
+.turbo/
+out/
+coverage/
+*.log
+
+# Environment files: only the examples are committed
+.env
+.env.*
+!.env.example
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+
+# Machine-specific
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json

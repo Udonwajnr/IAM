@@ -1,0 +1,183 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-paper: #edf3f4;
+  --color-surface: #ffffff;
+  --color-sunken: #f5f8f9;
+  --color-line: #d3dde1;
+  --color-line-strong: #6b7896;
+  --color-ink: #17254a;
+  --color-ink-soft: #46557a;
+  --color-engrave-teal: #187a80;
+  --color-teal-wash: #dcefee;
+  --color-engrave-rose: #b03a6c;
+  --color-rose-wash: #f8e4ec;
+  --color-amber: #8a5a00;
+  --color-amber-wash: #faeecf;
+  /* The two colors of charts. Teal and rose look alike to many colorblind people. */
+  --color-chart-1: #3b62c9;
+  --color-chart-2: #b03a6c;
+  --color-scrim: rgb(15 24 48 / 0.45);
+  /* Ultraviolet light, only on the landing page. */
+  --color-lamp: #5a4fe0;
+
+  --shadow-raised: 0 8px 28px -6px rgb(23 37 74 / 0.22);
+
+  --font-sans: var(--font-archivo), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+
+/* Only the dashboard sets this. Everything else stays light. */
+[data-theme='dark'] {
+  color-scheme: dark;
+  --color-paper: #0e1629;
+  --color-surface: #141d33;
+  --color-sunken: #19243d;
+  --color-line: #2a3754;
+  --color-line-strong: #7484a8;
+  --color-ink: #e6edf5;
+  --color-ink-soft: #a3b1cc;
+  --color-engrave-teal: #5cc0c4;
+  --color-teal-wash: #143a42;
+  --color-engrave-rose: #f08cb3;
+  --color-rose-wash: #43203a;
+  --color-amber: #ecc06a;
+  --color-amber-wash: #3d331f;
+  --color-chart-1: #6b8ce8;
+  --color-chart-2: #d9669a;
+  --color-scrim: rgb(4 8 18 / 0.65);
+  --shadow-raised: 0 8px 28px -6px rgb(0 0 0 / 0.6);
+}
+
+/* The landing page: the same two inks under an ultraviolet lamp. */
+[data-theme='uv'] {
+  color-scheme: dark;
+  --color-paper: #060816;
+  --color-surface: #0c1126;
+  --color-sunken: #090d1e;
+  --color-line: #1d2647;
+  --color-line-strong: #6374ab;
+  --color-ink: #eaf1ff;
+  --color-ink-soft: #9dabd0;
+  --color-engrave-teal: #3df5c4;
+  --color-teal-wash: #0b2f33;
+  --color-engrave-rose: #ff6fab;
+  --color-rose-wash: #371430;
+  --color-lamp: #8478ff;
+}
+html:has([data-theme='uv']) {
+  background: #060816;
+  scroll-behavior: smooth;
+  scroll-padding-top: 5rem;
+}
+
+@layer base {
+  body {
+    @apply bg-paper text-ink font-sans antialiased;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-engrave-teal);
+    outline-offset: 3px;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/*
+ * Motion of the landing page. Every loop stops with the button in its header,
+ * and nothing moves for people who asked their system for less motion.
+ */
+@keyframes comet {
+  from {
+    stroke-dashoffset: 0.16;
+  }
+  to {
+    stroke-dashoffset: -1;
+  }
+}
+@keyframes orbit {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@keyframes engrave {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes strike {
+  0%,
+  42% {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  72%,
+  100% {
+    opacity: 0;
+    transform: scale(1.7);
+  }
+}
+@keyframes cross {
+  0% {
+    stroke-dashoffset: 0.16;
+  }
+  46%,
+  100% {
+    stroke-dashoffset: -1;
+  }
+}
+@keyframes print {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+@utility comet {
+  stroke-dasharray: 0.16 2;
+  animation: comet 1.5s cubic-bezier(0.5, 0, 0.3, 1) both;
+}
+@utility comet-refused {
+  stroke-dasharray: 0.16 2;
+  animation: cross 5s linear infinite;
+}
+@utility strike {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: strike 5s ease-out infinite;
+}
+@utility orbit {
+  animation: orbit 60s linear infinite;
+}
+@utility engrave {
+  stroke-dasharray: 1;
+  animation: engrave 1.4s cubic-bezier(0.6, 0, 0.2, 1) both;
+}
+@utility print {
+  animation: print 2.4s steps(44) both;
+}
+
+[data-motion='off'] :is(.comet-refused, .strike, .orbit) {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: reduce) {
+  html:has([data-theme='uv']) {
+    scroll-behavior: auto;
+  }
+  /* Also for the variants of these classes, such as `group-hover:engrave`. */
+  [data-theme='uv'] * {
+    animation: none !important;
+  }
+}

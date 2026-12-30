@@ -1,0 +1,57 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "ui": "stream",
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "inputs": ["$TURBO_DEFAULT$", ".env*"],
+      "env": ["NEXT_PUBLIC_API_URL"],
+      "outputs": [".next/**", "!.next/cache/**", "!.next/dev/**"]
+    },
+    "test": {
+      "dependsOn": ["^test"]
+    },
+    "test:integration": {
+      "cache": false,
+      "passThroughEnv": ["DATABASE_URL", "REDIS_URL"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true,
+      "passThroughEnv": [
+        "NODE_ENV",
+        "HOST",
+        "PORT",
+        "LOG_LEVEL",
+        "CORS_ORIGINS",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "WEB_APP_URL",
+        "TRUST_PROXY_HOPS",
+        "ACCESS_TOKEN_ISSUER",
+        "ACCESS_TOKEN_PRIVATE_KEY",
+        "ACCESS_TOKEN_ADDITIONAL_PUBLIC_KEYS",
+        "ACCESS_TOKEN_TTL_SECONDS",
+        "ID_TOKEN_PRIVATE_KEY",
+        "ID_TOKEN_ADDITIONAL_PUBLIC_KEYS",
+        "ID_TOKEN_TTL_SECONDS",
+        "SECRET_ENCRYPTION_KEY",
+        "SECRET_ENCRYPTION_PREVIOUS_KEYS",
+        "SSO_ALLOW_LOCAL_PROVIDERS",
+        "SESSION_IDLE_SECONDS",
+        "SESSION_ABSOLUTE_SECONDS",
+        "END_USER_SESSION_IDLE_SECONDS",
+        "END_USER_SESSION_ABSOLUTE_SECONDS",
+        "BROWSER_SESSION_SECONDS",
+        "PASSWORD_MIN_LENGTH",
+        "MFA_RECOVERY_CODE_COUNT",
+        "EXPOSE_INVITATION_URLS",
+        "SHUTDOWN_TIMEOUT_MS",
+        "METRICS_HOST",
+        "METRICS_PORT",
+        "ALERT_INTERVAL_SECONDS",
+        "NEXT_PUBLIC_API_URL"
+      ]
+    }
+  }
+}

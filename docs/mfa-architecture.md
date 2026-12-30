@@ -537,7 +537,6 @@ What exists carries over: domains, challenges, policies, step-up, recovery codes
 - **A code does not say what it is for.** Someone tricked into reading one out gives it away.
 - **End users manage their factor only with a direct sign-in** to the application, like [their consents](oauth2-architecture.md#limitations). People who sign in on the page, or through a provider, get to set one up when it is required.
 - **Nobody is told by email** when a factor is added, removed or reset. It is in the audit log.
-- **Administrators have no page for this.** The API works, and a dashboard is a later phase.
 - **There is no "remember this device".** Everyone is asked at every sign-in, which on the page is once in 12 hours for each application.
 - **Changing one's password would need a recent proof, but nobody can do that yet.** Only an operator sets passwords. An endpoint for it must use `requireRecent`.
 - **Applications cannot ask for a step-up in the middle of a session** through the API of IdentityHub. They start an authorization request with `acr_values`, and `max_age` if it must be recent.

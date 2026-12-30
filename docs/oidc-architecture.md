@@ -388,7 +388,7 @@ sequenceDiagram
 | `email`   | `email`, `email_verified`                                                                                           |
 
 - **What is not known is left out**, not sent as null or an empty text.
-- **`email_verified` is true only if the end user's own record says so.** Nothing in IdentityHub sets that yet, because email verification comes in a later phase. Changing the address resets it. Never match accounts by an address that is not verified.
+- **`email_verified` is true only if the end user's own record says so.** Only [single sign-on through a verified domain](sso-architecture.md#attributes) sets that so far, because IdentityHub cannot send email to verify an address itself. Changing the address resets it. Never match accounts by an address that is not verified.
 - **`claims.js` is the complete list of what can leave.** `metadata`, status, phone number, roles and other identities are not in it. `address` and `phone` do not exist as scopes.
 - **They are stored as scopes of the application**, so consent, withdrawal and tokens work as for any other. Their meaning is fixed: the scope endpoints refuse to change them.
 - **The end user is asked**, with a sentence about each. An application that starts to use `email` asks again.

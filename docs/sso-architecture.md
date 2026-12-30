@@ -523,4 +523,4 @@ No conformance suite was run for either protocol. Try each product with a test o
 - **A sign-in counts for one application.** At the next one the person continues with a click, usually without typing anything.
 - **At most** 20 connections and 50 domains for each organization, and 5 certificates for each connection.
 
-There is no page for administrators yet. Everything is done through the API.
+Administrators set all of this up through the API or in the [dashboard](dashboard-architecture.md#pages).
